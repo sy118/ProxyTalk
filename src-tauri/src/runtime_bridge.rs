@@ -36,6 +36,9 @@ impl RuntimeError {
     }
 }
 
+type RuntimeResponseSender = Sender<Result<Value, RuntimeError>>;
+type PendingRequests = Arc<Mutex<HashMap<String, RuntimeResponseSender>>>;
+
 #[derive(Clone)]
 pub struct RuntimeBridge {
     inner: Arc<Inner>,
@@ -44,7 +47,7 @@ pub struct RuntimeBridge {
 struct Inner {
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
-    pending: Arc<Mutex<HashMap<String, Sender<Result<Value, RuntimeError>>>>>,
+    pending: PendingRequests,
     next_id: AtomicU64,
     stopping: AtomicBool,
 }
@@ -71,8 +74,7 @@ impl RuntimeBridge {
             .stdout
             .take()
             .ok_or_else(|| "回复运行时没有标准输出".to_string())?;
-        let pending: Arc<Mutex<HashMap<String, Sender<Result<Value, RuntimeError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let output_pending = pending.clone();
         thread::Builder::new()
             .name("proxytalk-runtime-output".to_string())
@@ -176,11 +178,7 @@ impl RuntimeBridge {
     }
 }
 
-fn read_output(
-    stdout: impl std::io::Read,
-    app: AppHandle,
-    pending: Arc<Mutex<HashMap<String, Sender<Result<Value, RuntimeError>>>>>,
-) {
+fn read_output(stdout: impl std::io::Read, app: AppHandle, pending: PendingRequests) {
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -224,10 +222,7 @@ fn read_output(
     );
 }
 
-fn fail_pending(
-    pending: &Arc<Mutex<HashMap<String, Sender<Result<Value, RuntimeError>>>>>,
-    error: RuntimeError,
-) {
+fn fail_pending(pending: &PendingRequests, error: RuntimeError) {
     if let Ok(mut values) = pending.lock() {
         for (_, sender) in values.drain() {
             let _ = sender.send(Err(error.clone()));
