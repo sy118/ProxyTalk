@@ -32,6 +32,7 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": ["nsis", "msi"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
     "externalBin": ["binaries/proxytalk-worker"],
     "windows": {
       "wix": { "language": "zh-CN" },
