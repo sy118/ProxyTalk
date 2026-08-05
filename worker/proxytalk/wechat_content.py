@@ -75,7 +75,7 @@ def parse_message(local_type: int, content: str, account_id: str) -> tuple[str, 
     if base_type != 49:
         return kind, content, quote, media, mentioned_me
 
-    root = parsed_xml or _safe_xml(content)
+    root = parsed_xml if parsed_xml is not None else _safe_xml(content)
     if root is None:
         return "link", "[链接/文件]", None, [], False
     title = _find_text(root, "title")
