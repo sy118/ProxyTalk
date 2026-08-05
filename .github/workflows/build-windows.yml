@@ -1,0 +1,276 @@
+name: Build Windows installers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["V*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^V((0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*))$') {
+            throw "Release tag must use uppercase V and canonical SemVer: $tag"
+          }
+          $version = $Matches[1]
+          $packageVersion = (Get-Content -Raw -Encoding utf8 package.json | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content -Raw -Encoding utf8 src-tauri\tauri.conf.json | ConvertFrom-Json).version
+          $cargoToml = Get-Content -Raw -Encoding utf8 src-tauri\Cargo.toml
+          $packageBlock = [regex]::Match($cargoToml, '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)')
+          $cargoMatch = [regex]::Match($packageBlock.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $packageBlock.Success -or -not $cargoMatch.Success) { throw "Cannot read Cargo package version" }
+          $versions = @($packageVersion, $tauriVersion, $cargoMatch.Groups[1].Value)
+          if (@($versions | Where-Object { $_ -ne $version }).Count -gt 0) {
+            throw "Tag $tag does not match desktop metadata: $($versions -join ', ')"
+          }
+          git fetch origin main:refs/remotes/origin/main --no-tags --quiet
+          if ($LASTEXITCODE -ne 0) { throw "Cannot fetch origin/main" }
+          git merge-base --is-ancestor $env:GITHUB_SHA refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Release commit is not contained in origin/main" }
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.13.1
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          python -m pip install -r requirements.txt "pyinstaller==6.21.0"
+
+      - name: Run verification
+        run: |
+          python -m unittest discover -s tests -v
+          pnpm test
+          pnpm typecheck
+
+      - name: Build Python sidecar
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm worker\proxytalk_worker.spec
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
+          & dist\proxytalk-worker.exe --self-check
+          if ($LASTEXITCODE -ne 0) { throw "Sidecar self-check failed" }
+          New-Item -ItemType Directory -Force src-tauri\binaries | Out-Null
+          Copy-Item dist\proxytalk-worker.exe src-tauri\binaries\proxytalk-worker-x86_64-pc-windows-msvc.exe
+
+      - name: Verify Rust
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          cargo clippy --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Build unsigned snapshot installers
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --no-sign
+
+      - name: Build updater-signed release installers
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY is required for updater artifacts"
+          }
+          pnpm tauri build --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Signed Tauri build failed" }
+
+      - name: Validate installer output
+        shell: pwsh
+        run: |
+          $exe = @(Get-ChildItem src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\*.exe -File)
+          $msi = @(Get-ChildItem src-tauri\target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi -File)
+          if ($exe.Count -ne 1) { throw "Expected exactly one NSIS installer" }
+          if ($msi.Count -ne 1) { throw "Expected exactly one MSI installer" }
+
+      - name: Validate updater signatures
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $installers = @(
+            Get-ChildItem src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\*.exe -File
+            Get-ChildItem src-tauri\target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi -File
+          )
+          foreach ($installer in $installers) {
+            if (-not (Test-Path -LiteralPath "$($installer.FullName).sig" -PathType Leaf)) {
+              throw "Updater signature is missing: $($installer.Name).sig"
+            }
+          }
+
+      - name: Upload snapshot installers
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxytalk-windows-x64-${{ github.run_number }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+
+      - name: Upload release installers
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxytalk-windows-x64-release
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.sig
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/V')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          name: proxytalk-windows-x64-release
+          path: release-assets
+
+      - name: Require public updater source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = "public" || {
+            echo "The configured updater requires a public GitHub Release." >&2
+            exit 1
+          }
+
+      - name: Create draft GitHub Release
+        id: draft_release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          name: ${{ github.ref_name }}
+          files: |
+            release-assets/**/*.exe
+            release-assets/**/*.exe.sig
+            release-assets/**/*.msi
+            release-assets/**/*.msi.sig
+
+      - name: Generate updater manifest
+        uses: actions/github-script@v8
+        env:
+          RELEASE_ID: ${{ steps.draft_release.outputs.id }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        with:
+          script: |
+            const fs = require("fs");
+            const path = require("path");
+            const releaseId = Number(process.env.RELEASE_ID);
+            const tag = process.env.RELEASE_TAG;
+            const { owner, repo } = context.repo;
+            const { data: release } = await github.rest.repos.getRelease({ owner, repo, release_id: releaseId });
+            if (release.tag_name !== tag || !/^V\d+\.\d+\.\d+$/.test(tag)) {
+              throw new Error(`Unexpected Release tag: ${release.tag_name}`);
+            }
+            const nsis = release.assets.filter((asset) => asset.name.endsWith(".exe"));
+            const msi = release.assets.filter((asset) => asset.name.endsWith(".msi"));
+            if (nsis.length !== 1 || msi.length !== 1) throw new Error("Expected one NSIS and one MSI asset");
+            const findLocal = (suffix) => {
+              const found = [];
+              const visit = (directory) => fs.readdirSync(directory, { withFileTypes: true }).forEach((item) => {
+                const itemPath = path.join(directory, item.name);
+                if (item.isDirectory()) visit(itemPath);
+                else if (item.name.endsWith(suffix)) found.push(itemPath);
+              });
+              visit("release-assets");
+              if (found.length !== 1) throw new Error(`Expected one *${suffix}, found ${found.length}`);
+              return found[0];
+            };
+            const entry = (asset, signatureSuffix) => ({
+              signature: fs.readFileSync(findLocal(signatureSuffix), "utf8").trim(),
+              url: `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(asset.name)}`,
+            });
+            const nsisEntry = entry(nsis[0], ".exe.sig");
+            const manifest = {
+              version: tag.replace(/^V/, ""),
+              notes: release.body || "",
+              pub_date: release.published_at || release.created_at || new Date().toISOString(),
+              platforms: {
+                "windows-x86_64": nsisEntry,
+                "windows-x86_64-nsis": nsisEntry,
+                "windows-x86_64-msi": entry(msi[0], ".msi.sig"),
+              },
+            };
+            fs.writeFileSync("release-assets/latest.json", `${JSON.stringify(manifest, null, 2)}\n`);
+
+      - name: Upload updater manifest and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" release-assets/latest.json --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+
+      - name: Verify public updater manifest
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          manifest_url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json"
+          for attempt in $(seq 1 30); do
+            if curl --fail --location --output latest.json "$manifest_url" && python - "$RELEASE_TAG" <<'PY'
+          import json, sys
+          tag = sys.argv[1]
+          with open("latest.json", encoding="utf-8") as handle:
+              manifest = json.load(handle)
+          assert manifest["version"] == tag.removeprefix("V"), manifest
+          assert all(item["signature"].strip() for item in manifest["platforms"].values())
+          assert all(f"/releases/download/{tag}/" in item["url"] for item in manifest["platforms"].values())
+          PY
+            then break; fi
+            if [ "$attempt" -eq 30 ]; then exit 1; fi
+            sleep 3
+          done

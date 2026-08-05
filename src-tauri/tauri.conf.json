@@ -1,0 +1,56 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ProxyTalk",
+  "version": "0.0.1",
+  "identifier": "com.sy118.proxytalk",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build:renderer",
+    "frontendDist": "../frontend-dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ProxyTalk",
+        "width": 1440,
+        "height": 880,
+        "minWidth": 1080,
+        "minHeight": 680,
+        "center": true,
+        "decorations": false,
+        "resizable": true,
+        "shadow": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis", "msi"],
+    "externalBin": ["binaries/proxytalk-worker"],
+    "windows": {
+      "wix": { "language": "zh-CN" },
+      "nsis": { "installMode": "currentUser" },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
+    },
+    "shortDescription": "本地微信回复草稿助手",
+    "longDescription": "读取本人本机微信聊天记录，结合提示词、Skill 和 MCP 生成可审核的回复草稿。"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYyNkFFNzYxQUM1MEU5ODAKUldTQTZWQ3NZZWRxWWxhNnNCWDR5dk9uQlpaSUlIV1drQlJVMVY2a3ZON3M0WkZ4cExPT1pkUXAK",
+      "endpoints": [
+        "https://github.com/sy118/ProxyTalk/releases/latest/download/latest.json"
+      ],
+      "windows": { "installMode": "passive" }
+    }
+  }
+}

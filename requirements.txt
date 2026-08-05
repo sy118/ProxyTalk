@@ -1,0 +1,4 @@
+pycryptodome==3.23.0
+zstandard==0.23.0
+mcp==1.12.4
+silk-python==0.2.8

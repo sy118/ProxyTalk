@@ -1,0 +1,26 @@
+[package]
+name = "proxytalk"
+version = "0.0.1"
+description = "Local WeChat reply drafting assistant"
+authors = ["sy118"]
+edition = "2021"
+
+[lib]
+name = "proxytalk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+
+[target.'cfg(windows)'.dependencies]
+uiautomation = { version = "0.25.0", default-features = true }
