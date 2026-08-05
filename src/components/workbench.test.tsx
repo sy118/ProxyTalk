@@ -61,8 +61,8 @@ describe("reply workbench", () => {
     const projects = [project("p1", "朋友"), project("p2", "同事")];
     const view = render(<ExportDialog open projects={projects} initialProjectId="p1" busy={false} onClose={vi.fn()} onExport={onExport} />);
     fireEvent.change(view.getByLabelText("聊天项目"), { target: { value: "p2" } });
-    fireEvent.change(view.getByLabelText("开始时间"), { target: { value: "2026-08-01T09:30" } });
-    fireEvent.change(view.getByLabelText("结束时间"), { target: { value: "2026-08-02T18:00" } });
+    fireEvent.change(view.getByLabelText(/^开始时间/), { target: { value: "2026-08-01T09:30" } });
+    fireEvent.change(view.getByLabelText(/^结束时间/), { target: { value: "2026-08-02T18:00" } });
     fireEvent.click(view.getByText("选择目录并导出"));
     await waitFor(() => expect(onExport).toHaveBeenCalledWith(
       "p2",
@@ -74,8 +74,8 @@ describe("reply workbench", () => {
   it("rejects an inverted export range before opening a destination", async () => {
     const onExport = vi.fn().mockResolvedValue(undefined);
     const view = render(<ExportDialog open projects={[project()]} initialProjectId="p1" busy={false} onClose={vi.fn()} onExport={onExport} />);
-    fireEvent.change(view.getByLabelText("开始时间"), { target: { value: "2026-08-03T09:30" } });
-    fireEvent.change(view.getByLabelText("结束时间"), { target: { value: "2026-08-02T18:00" } });
+    fireEvent.change(view.getByLabelText(/^开始时间/), { target: { value: "2026-08-03T09:30" } });
+    fireEvent.change(view.getByLabelText(/^结束时间/), { target: { value: "2026-08-02T18:00" } });
     fireEvent.click(view.getByText("选择目录并导出"));
     expect(await view.findByText("开始时间不能晚于结束时间。")).toBeTruthy();
     expect(onExport).not.toHaveBeenCalled();
