@@ -63,7 +63,13 @@ pub fn window_minimize(window: WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 pub fn window_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
-    window.toggle_maximize().map_err(|error| error.to_string())
+    let is_maximized = window.is_maximized().map_err(|error| error.to_string())?;
+    if is_maximized {
+        window.unmaximize()
+    } else {
+        window.maximize()
+    }
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
