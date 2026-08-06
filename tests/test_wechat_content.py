@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from worker.proxytalk.wechat_content import parse_message, split_group_sender
-from worker.proxytalk.wechat_source import LocalWeChatSource
+from worker.proxytalk.wechat_source import KEY_VAULT_NAME, LocalWeChatSource
 from worker.proxytalk.vault import MemoryVault
 
 
@@ -18,6 +20,15 @@ class _CursorStore:
 
     def cursors(self, project_id):
         return self.values.get(project_id, {})
+
+
+class _SettingsStore(_CursorStore):
+    def __init__(self, db_dir: Path):
+        super().__init__()
+        self.db_dir = db_dir
+
+    def get_setting(self, key, fallback=None):
+        return str(self.db_dir) if key == "wechatDbDir" else fallback
 
 
 class _FixtureSource(LocalWeChatSource):
@@ -38,6 +49,41 @@ class _FixtureSource(LocalWeChatSource):
 
 
 class WechatContentTests(unittest.TestCase):
+    def test_source_is_ready_only_when_every_encrypted_database_has_a_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "wxid_me" / "db_storage"
+            (root / "session").mkdir(parents=True)
+            (root / "message").mkdir()
+            salts = [bytes([value]) * 16 for value in (1, 2)]
+            (root / "session/session.db").write_bytes(salts[0] + bytes(4096 - 16))
+            (root / "message/message_0.db").write_bytes(
+                salts[1] + bytes(4096 - 16)
+            )
+            vault = MemoryVault()
+            vault.put_text(KEY_VAULT_NAME, json.dumps({salts[0].hex(): "00" * 32}))
+            source = LocalWeChatSource(
+                _SettingsStore(root), vault, Path(directory) / "temporary"
+            )
+
+            with patch(
+                "worker.proxytalk.wechat_source.discover_wechat_roots",
+                return_value=[],
+            ), patch(
+                "worker.proxytalk.wechat_source.wechat_is_running",
+                return_value=True,
+            ):
+                partial = source.inspect()
+                vault.put_text(
+                    KEY_VAULT_NAME,
+                    json.dumps({salt.hex(): "00" * 32 for salt in salts}),
+                )
+                complete = source.inspect()
+
+            self.assertEqual(partial["coveredDatabaseCount"], 1)
+            self.assertFalse(partial["ready"])
+            self.assertEqual(complete["coveredDatabaseCount"], 2)
+            self.assertTrue(complete["ready"])
+
     def test_quote_link_image_and_voice_are_normalized(self):
         quote_xml = """<msg><appmsg><type>57</type><title>收到</title><refermsg><displayname>朋友</displayname><content>原消息</content></refermsg><atuserlist>wxid_me</atuserlist></appmsg></msg>"""
         kind, text, quote, media, mentioned = parse_message(49, quote_xml, "wxid_me")

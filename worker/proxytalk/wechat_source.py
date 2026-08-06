@@ -142,7 +142,7 @@ class LocalWeChatSource:
             "keyCount": key_count,
             "databaseCount": len(databases),
             "coveredDatabaseCount": covered,
-            "ready": bool(selected and databases and covered),
+            "ready": bool(selected and databases and covered == len(databases)),
             "imageKeyConfigured": self.vault.has(IMAGE_KEY_VAULT_NAME),
         }
 

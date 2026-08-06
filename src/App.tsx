@@ -19,7 +19,7 @@ import type { AppSnapshot, Chat, ChatMessage, Draft, McpServer, Project, Provide
 const initialUpdate: UpdateState = { status: "idle", version: "", notes: "", progress: 0, error: "" };
 
 export default function App() {
-  const [version, setVersion] = useState("V0.0.1");
+  const [version, setVersion] = useState("V0.0.2");
   const [snapshot, setSnapshot] = useState<AppSnapshot>();
   const [selectedId, setSelectedId] = useState("");
   const [messageCache, setMessageCache] = useState<Record<string, ChatMessage[]>>({});

@@ -4,7 +4,7 @@ ProxyTalk 是一个面向 Windows x64 的本地微信回复助手。它把一个
 
 草稿只能复制，或在严格校验当前微信聊天后填入空白输入框。ProxyTalk 不会点击发送按钮、不会模拟 Enter，也不提供自动发送。
 
-> 当前版本：`V0.0.1`（应用内部 SemVer 为 `0.0.1`）。首版只支持一个已经登录的个人微信账号和 WeChat 4.x。微信升级可能改变数据库或 UI Automation 结构；遇到不兼容时应用会明确报错，不会修改微信原始数据库。
+> 当前版本：`V0.0.2`（应用内部 SemVer 为 `0.0.2`）。当前只支持一个已经登录的个人微信账号和 WeChat 4.x。微信升级可能改变数据库或 UI Automation 结构；遇到不兼容时应用会明确报错，不会修改微信原始数据库。
 
 ## 主要能力
 
@@ -113,7 +113,7 @@ PyInstaller
 
 私钥和密码不得提交到仓库。Tauri updater 公钥已经写入 `src-tauri/tauri.conf.json`。首版没有默认配置付费 Authenticode 证书，因此 Windows 仍可能显示 SmartScreen 提示；这与 Tauri updater 自身的更新签名校验是两套机制。
 
-`V0.0.1` 的发布顺序是：先让 `main` 的 CI 与快照工作流通过，再推送 `V0.0.1` 标签。Release 工作流会生成 `latest.json`，其中版本为 `0.0.1`，资产 URL 保留大写标签路径 `V0.0.1`。应用固定从下面的公开地址检查更新：
+`V0.0.2` 的发布顺序是：先让 `main` 的 CI 与快照工作流通过，再推送 `V0.0.2` 标签。Release 工作流会生成 `latest.json`，其中版本为 `0.0.2`，资产 URL 保留大写标签路径 `V0.0.2`。应用固定从下面的公开地址检查更新：
 
 <https://github.com/sy118/ProxyTalk/releases/latest/download/latest.json>
 

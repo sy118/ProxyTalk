@@ -15,8 +15,8 @@ class ReleaseMetadataTests(unittest.TestCase):
         tauri = json.loads((ROOT / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
         cargo = (ROOT / "src-tauri/Cargo.toml").read_text(encoding="utf-8")
         cargo_version = re.search(r'(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"', cargo).group(1)
-        self.assertEqual(package["version"], "0.0.1")
-        self.assertEqual({package["version"], tauri["version"], cargo_version}, {"0.0.1"})
+        self.assertEqual(package["version"], "0.0.2")
+        self.assertEqual({package["version"], tauri["version"], cargo_version}, {"0.0.2"})
 
     def test_release_workflow_uses_uppercase_v_tags(self):
         workflow = (ROOT / ".github/workflows/build-windows.yml").read_text(encoding="utf-8")

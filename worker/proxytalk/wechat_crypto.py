@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 from ctypes import wintypes
 import hashlib
 import hmac
 import io
+import os
 from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
 import time
-from typing import Callable
+from typing import Callable, Iterable
 
 from Crypto.Cipher import AES
 
@@ -25,11 +27,55 @@ RESERVE_SIZE = 80
 IV_SIZE = 16
 HMAC_SIZE = 64
 SQLITE_HEADER = b"SQLite format 3\x00"
+SQLCIPHER_KDF_ITERATIONS = 256_000
+
+_V4_POINTER_SUFFIX = (
+    (b"\x00" * 10)
+    + b"\x20"
+    + (b"\x00" * 7)
+    + b"\x2f"
+    + (b"\x00" * 7)
+)
+_V4_DLL_KEY_PATTERN = re.compile(
+    b"\x48\xBA(.{8}).{3,8}?"
+    b"\x48\xBA(.{8}).{3,8}?"
+    b"\x48\xBA(.{8}).{3,8}?"
+    b"\x48\xBA(.{8}).{3,8}?"
+    b"\x48\x85\xC0",
+    re.DOTALL,
+)
 
 
 def derive_hmac_key(encryption_key: bytes, salt: bytes) -> bytes:
     mac_salt = bytes(value ^ 0x3A for value in salt)
     return hashlib.pbkdf2_hmac("sha512", encryption_key, mac_salt, 2, dklen=32)
+
+
+def derive_encryption_key(key_material: bytes, salt: bytes) -> bytes:
+    """Derive a per-database SQLCipher key from account-level V4 key material."""
+    return hashlib.pbkdf2_hmac(
+        "sha512",
+        key_material,
+        salt,
+        SQLCIPHER_KDF_ITERATIONS,
+        dklen=32,
+    )
+
+
+def resolve_encryption_key(
+    key_material: bytes,
+    salt: bytes,
+    encrypted_page: bytes,
+) -> bytes | None:
+    """Accept either a raw page key or account-level SQLCipher key material."""
+    if len(key_material) != 32:
+        return None
+    if page_hmac_is_valid(key_material, salt, encrypted_page, 1):
+        return key_material
+    derived = derive_encryption_key(key_material, salt)
+    if page_hmac_is_valid(derived, salt, encrypted_page, 1):
+        return derived
+    return None
 
 
 def page_hmac_is_valid(encryption_key: bytes, salt: bytes, encrypted_page: bytes, page_no: int) -> bool:
@@ -43,8 +89,17 @@ def page_hmac_is_valid(encryption_key: bytes, salt: bytes, encrypted_page: bytes
     return hmac.compare_digest(digest.digest(), expected)
 
 
-def decrypt_page(encryption_key: bytes, salt: bytes, encrypted_page: bytes, page_no: int) -> bytes:
-    if not page_hmac_is_valid(encryption_key, salt, encrypted_page, page_no):
+def decrypt_page(
+    encryption_key: bytes,
+    salt: bytes,
+    encrypted_page: bytes,
+    page_no: int,
+    *,
+    strict_hmac: bool = True,
+) -> bytes:
+    if strict_hmac and not page_hmac_is_valid(
+        encryption_key, salt, encrypted_page, page_no
+    ):
         raise ProxyTalkError(
             "WECHAT_KEY_INVALID",
             "微信数据库密钥校验失败，可能需要重新扫描密钥。",
@@ -100,18 +155,27 @@ def decrypt_database(snapshot: Path, output: Path, encryption_key: bytes) -> Non
     with snapshot.open("rb") as handle:
         first = handle.read(PAGE_SIZE)
     salt = first[:SALT_SIZE]
-    if not page_hmac_is_valid(encryption_key, salt, first, 1):
+    resolved_key = resolve_encryption_key(encryption_key, salt, first)
+    if resolved_key is None:
         raise ProxyTalkError("WECHAT_KEY_INVALID", "微信数据库密钥无效，请重新扫描。")
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with snapshot.open("rb") as source, output.open("w+b") as target:
         for page_no in range(1, size // PAGE_SIZE + 1):
             encrypted = source.read(PAGE_SIZE)
-            target.write(decrypt_page(encryption_key, salt, encrypted, page_no))
+            target.write(
+                decrypt_page(
+                    resolved_key,
+                    salt,
+                    encrypted,
+                    page_no,
+                    strict_hmac=page_no == 1,
+                )
+            )
 
         wal_path = Path(f"{snapshot}-wal")
         if wal_path.is_file() and wal_path.stat().st_size >= 32:
-            _fold_wal(target, wal_path, encryption_key, salt)
+            _fold_wal(target, wal_path, resolved_key, salt)
         target.flush()
 
     with output.open("rb") as handle:
@@ -154,7 +218,13 @@ def _fold_wal(target, wal_path: Path, encryption_key: bytes, salt: bytes) -> Non
             return
         final_size = 0
         for page_no, database_pages, encrypted_page in frames[: last_commit + 1]:
-            decrypted = decrypt_page(encryption_key, salt, encrypted_page, page_no)
+            decrypted = decrypt_page(
+                encryption_key,
+                salt,
+                encrypted_page,
+                page_no,
+                strict_hmac=page_no == 1,
+            )
             target.seek((page_no - 1) * PAGE_SIZE)
             target.write(decrypted)
             if database_pages:
@@ -180,12 +250,224 @@ def collect_encrypted_databases(root: Path) -> list[tuple[Path, str, bytes]]:
     return result
 
 
+def pointer_record_addresses(data: bytes) -> list[int]:
+    """Extract V4 key-buffer pointers from Weixin's in-memory metadata records."""
+    addresses: list[int] = []
+    seen: set[int] = set()
+    offset = 0
+    while True:
+        suffix_at = data.find(_V4_POINTER_SUFFIX, offset)
+        if suffix_at < 0:
+            break
+        record_at = suffix_at - 6
+        if record_at >= 0:
+            address = struct.unpack_from("<Q", data, record_at)[0]
+            if 0x10000 <= address < 0x8000_0000_0000 and address not in seen:
+                seen.add(address)
+                addresses.append(address)
+        offset = suffix_at + 1
+    return addresses
+
+
+def dll_internal_key_candidates(data: bytes) -> list[bytes]:
+    """Extract functional 32-byte V4 XOR-mask candidates from a DLL byte range."""
+    values: list[bytes] = []
+    seen: set[bytes] = set()
+    offset = 0
+    while True:
+        instruction_at = data.find(b"\x48\xBA", offset)
+        if instruction_at < 0:
+            break
+        match = _V4_DLL_KEY_PATTERN.match(data[instruction_at : instruction_at + 85])
+        if match:
+            value = b"".join(match.groups())
+            if value not in seen:
+                seen.add(value)
+                values.append(value)
+            offset = instruction_at + len(match.group(0))
+        else:
+            offset = instruction_at + 1
+    return values
+
+
+def _potential_key(value: bytes) -> bool:
+    if len(value) != 32 or len(set(value)) < 15:
+        return False
+    return sum(32 <= byte <= 126 for byte in value) <= 24
+
+
+def resolve_v4_key_material(
+    memory_candidates: Iterable[bytes],
+    internal_key_candidates: Iterable[bytes],
+    encrypted_page: bytes,
+) -> tuple[bytes, bool] | None:
+    """Resolve account-level V4 material without exposing it outside this seam.
+
+    The bool records whether the valid memory value required the installation
+    DLL mask. Both raw page keys and account-level derived keys are accepted.
+    """
+    if len(encrypted_page) != PAGE_SIZE:
+        return None
+    memory_values = list(dict.fromkeys(
+        bytes(value) for value in memory_candidates if _potential_key(bytes(value))
+    ))
+    masks = list(dict.fromkeys(
+        bytes(value) for value in internal_key_candidates if len(bytes(value)) == 32
+    ))
+    plans: list[tuple[bytes, bool]] = []
+    for memory_value in memory_values:
+        plans.extend(
+            (
+                bytes(left ^ right for left, right in zip(memory_value, mask)),
+                True,
+            )
+            for mask in masks
+        )
+        plans.append((memory_value, False))
+    if not plans:
+        return None
+
+    salt = encrypted_page[:SALT_SIZE]
+
+    def verify(plan: tuple[bytes, bool]) -> tuple[bytes, bool] | None:
+        material, used_mask = plan
+        return plan if resolve_encryption_key(material, salt, encrypted_page) else None
+
+    worker_count = max(4, min(32, os.cpu_count() or 4, len(plans)))
+    executor = ThreadPoolExecutor(max_workers=worker_count)
+    futures = [executor.submit(verify, plan) for plan in plans]
+    try:
+        for future in as_completed(futures):
+            value = future.result()
+            if value is not None:
+                return value
+    finally:
+        for future in futures:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+    return None
+
+
+def _process_executable_path(pid: int) -> Path | None:
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    process = kernel32.OpenProcess(0x1000, False, pid)
+    if not process:
+        return None
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buffer))
+        if not kernel32.QueryFullProcessImageNameW(
+            process, 0, buffer, ctypes.byref(size)
+        ):
+            return None
+        return Path(buffer.value)
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def _wechat_dll_paths(pids: Iterable[int]) -> list[Path]:
+    values: list[Path] = []
+    seen: set[str] = set()
+    for pid in pids:
+        executable = _process_executable_path(pid)
+        if executable is None:
+            continue
+        install_dir = executable.parent
+        candidates = [
+            *(install_dir / name for name in ("Weixin.dll", "WeChat.dll")),
+            *(install_dir.glob("*/Weixin.dll")),
+            *(install_dir.glob("*/WeChat.dll")),
+            *(install_dir.glob("install/*/Weixin.dll")),
+            *(install_dir.glob("install/*/WeChat.dll")),
+        ]
+        for candidate in candidates:
+            try:
+                if not candidate.is_file():
+                    continue
+                key = str(candidate.resolve()).casefold()
+            except OSError:
+                continue
+            if key not in seen:
+                seen.add(key)
+                values.append(candidate)
+    values.sort(
+        key=lambda path: path.stat().st_mtime_ns if path.is_file() else 0,
+        reverse=True,
+    )
+    return values
+
+
+def _scan_dll_internal_keys(path: Path) -> list[bytes]:
+    found: list[bytes] = []
+    overlap = b""
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(2 * 1024 * 1024):
+                data = overlap + chunk
+                for value in dll_internal_key_candidates(data):
+                    if value not in found:
+                        found.append(value)
+                overlap = data[-128:]
+    except OSError:
+        return []
+    return found
+
+
+def _read_pointer_keys(pid: int, addresses: Iterable[int]) -> list[bytes]:
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    process = kernel32.OpenProcess(0x0010 | 0x0400, False, pid)
+    if not process:
+        return []
+    values: list[bytes] = []
+    try:
+        for address in addresses:
+            buffer = ctypes.create_string_buffer(32)
+            read = ctypes.c_size_t()
+            if not kernel32.ReadProcessMemory(
+                process,
+                ctypes.c_void_p(address),
+                buffer,
+                32,
+                ctypes.byref(read),
+            ) or read.value != 32:
+                continue
+            value = bytes(buffer.raw)
+            if _potential_key(value) and value not in values:
+                values.append(value)
+    finally:
+        kernel32.CloseHandle(process)
+    return values
+
+
 def scan_wechat_process_keys(
     root: Path,
     *,
     progress: Callable[[dict], None] | None = None,
 ) -> dict[str, str]:
-    """Find and HMAC-verify cached SQLCipher keys in running Weixin.exe processes."""
+    """Recover V4 account key material and return verified per-database keys."""
     if not sys_is_windows():
         raise ProxyTalkError("WECHAT_PLATFORM_UNSUPPORTED", "微信密钥扫描仅支持 Windows。")
     databases = collect_encrypted_databases(root)
@@ -200,28 +482,130 @@ def scan_wechat_process_keys(
     if not pids:
         raise ProxyTalkError("WECHAT_NOT_RUNNING", "Weixin.exe 未运行，请先登录微信。")
 
+    internal_keys: list[bytes] = []
+    dll_paths = _wechat_dll_paths(pids)
+    for dll_path in dll_paths:
+        for value in _scan_dll_internal_keys(dll_path):
+            if value not in internal_keys:
+                internal_keys.append(value)
+    if progress:
+        progress(
+            {
+                "phase": "installation_scan",
+                "dllCount": len(dll_paths),
+                "dllMaskCount": len(internal_keys),
+                "found": len(found),
+                "total": len(by_salt),
+            }
+        )
+
+    total_scanned = 0
+    total_pointer_candidates = 0
     for pid in pids:
         scanned = 0
+        pointer_addresses: set[int] = set()
+        text_candidates: list[bytes] = []
         for block in _readable_process_blocks(pid):
             scanned += len(block)
+            total_scanned += len(block)
+            pointer_addresses.update(pointer_record_addresses(block))
             for candidate in _key_candidates(block):
                 key = bytes.fromhex(candidate)
+                if key not in text_candidates:
+                    text_candidates.append(key)
                 for salt in tuple(remaining):
-                    if page_hmac_is_valid(key, bytes.fromhex(salt), by_salt[salt][0][1], 1):
-                        found[salt] = candidate.lower()
+                    page_key = resolve_encryption_key(
+                        key, bytes.fromhex(salt), by_salt[salt][0][1]
+                    )
+                    if page_key is not None:
+                        found[salt] = page_key.hex()
                         remaining.remove(salt)
             if progress and scanned % (128 * 1024 * 1024) < len(block):
-                progress({"pid": pid, "scannedBytes": scanned, "found": len(found), "total": len(by_salt)})
+                progress(
+                    {
+                        "phase": "process_scan",
+                        "pid": pid,
+                        "scannedBytes": scanned,
+                        "pointerCount": len(pointer_addresses),
+                        "found": len(found),
+                        "total": len(by_salt),
+                    }
+                )
             if not remaining:
                 break
+
+        if remaining:
+            memory_candidates = _read_pointer_keys(pid, pointer_addresses)
+            total_pointer_candidates += len(memory_candidates)
+            for value in text_candidates:
+                if value not in memory_candidates:
+                    memory_candidates.append(value)
+            probe_salt = min(
+                remaining,
+                key=lambda salt: _database_probe_priority(root, by_salt[salt][0][0]),
+            )
+            resolved = resolve_v4_key_material(
+                memory_candidates,
+                internal_keys,
+                by_salt[probe_salt][0][1],
+            )
+            if resolved is not None:
+                account_key, used_mask = resolved
+                for salt in tuple(remaining):
+                    page_key = resolve_encryption_key(
+                        account_key,
+                        bytes.fromhex(salt),
+                        by_salt[salt][0][1],
+                    )
+                    if page_key is not None:
+                        found[salt] = page_key.hex()
+                        remaining.remove(salt)
+                if progress:
+                    progress(
+                        {
+                            "phase": "key_verification",
+                            "pid": pid,
+                            "candidateCount": len(memory_candidates),
+                            "maskApplied": used_mask,
+                            "found": len(found),
+                            "total": len(by_salt),
+                        }
+                    )
         if not remaining:
             break
     if not found:
+        message = (
+            "无法读取微信进程内存，请以管理员身份运行 ProxyTalk 后重试。"
+            if not total_scanned
+            else "已扫描微信进程，但没有找到与当前账号数据库匹配的 V4 密钥。"
+        )
         raise ProxyTalkError(
             "WECHAT_KEY_SCAN_FAILED",
-            "没有从微信进程中找到可验证的数据库密钥。请尝试以管理员身份运行 ProxyTalk。",
+            message,
+            retryable=True,
+            details={
+                "databaseCount": len(databases),
+                "processCount": len(pids),
+                "scannedBytes": total_scanned,
+                "dllMaskCount": len(internal_keys),
+                "pointerCandidateCount": total_pointer_candidates,
+            },
         )
     return found
+
+
+def _database_probe_priority(root: Path, path: Path) -> tuple[int, str]:
+    try:
+        relative = path.relative_to(root).as_posix().casefold()
+    except ValueError:
+        relative = path.as_posix().casefold()
+    if relative == "session/session.db":
+        return 0, relative
+    if relative == "message/message_0.db":
+        return 1, relative
+    if relative.startswith("message/"):
+        return 2, relative
+    return 3, relative
 
 
 def _key_candidates(data: bytes):
