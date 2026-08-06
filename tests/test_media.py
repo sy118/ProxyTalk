@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -11,6 +13,11 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 
 from worker.proxytalk.vault import MemoryVault
+from worker.proxytalk.wechat_image import (
+    derive_image_key_pair,
+    resolve_derived_image_key,
+    resolve_memory_image_key,
+)
 from worker.proxytalk.wechat_source import IMAGE_KEY_VAULT_NAME, LocalWeChatSource
 
 
@@ -23,6 +30,65 @@ class FakeStore:
 
 
 class MediaTests(unittest.TestCase):
+    @staticmethod
+    def _v2_image(raw: bytes, aes_key: str, xor_key: int) -> bytes:
+        aes_size = 16
+        xor_size = 2
+        encrypted_head = AES.new(aes_key.encode("ascii"), AES.MODE_ECB).encrypt(
+            pad(raw[:aes_size], 16)
+        )
+        return (
+            b"\x07\x08V2\x08\x07"
+            + struct.pack("<LL", aes_size, xor_size)
+            + b"\0"
+            + encrypted_head
+            + raw[aes_size:-xor_size]
+            + bytes(value ^ xor_key for value in raw[-xor_size:])
+        )
+
+    def test_image_key_is_derived_and_verified_against_a_real_v2_image(self):
+        code = 0x1234A5
+        wxid = "wxid_fixture"
+        pair = derive_image_key_pair(code, wxid)
+        raw = b"\xff\xd8\xff\xe0" + bytes(range(1, 65)) + b"\xff\xd9"
+        template = self._v2_image(raw, pair.aes_key, pair.xor_key)
+
+        resolved = resolve_derived_image_key([code], [wxid], [template])
+
+        self.assertEqual(resolved, pair)
+
+    def test_image_key_memory_candidate_must_pass_v2_image_verification(self):
+        code = 0x4321B6
+        wxid = "wxid_memory_fixture"
+        digest = hashlib.md5(f"{code}{wxid}".encode("utf-8")).hexdigest()
+        pair = derive_image_key_pair(code, wxid)
+        raw = b"\xff\xd8\xff\xe1" + bytes(range(1, 65)) + b"\xff\xd9"
+        template = self._v2_image(raw, pair.aes_key, pair.xor_key)
+
+        resolved = resolve_memory_image_key(
+            [b"prefix:" + digest.encode("ascii") + b":suffix"],
+            [template],
+        )
+
+        self.assertEqual(resolved, pair)
+
+    def test_v2_image_uses_the_verified_xor_and_aes_key_pair(self):
+        source = object.__new__(LocalWeChatSource)
+        source.vault = MemoryVault()
+        aes_key = "0123456789abcdef"
+        xor_key = 0xA5
+        source.vault.put_text(
+            IMAGE_KEY_VAULT_NAME,
+            json.dumps(
+                {"aesKey": aes_key, "xorKey": xor_key, "verified": True},
+                separators=(",", ":"),
+            ),
+        )
+        raw = b"\xff\xd8\xff\xe0" + bytes(range(1, 65)) + b"\xff\xd9"
+        encoded = self._v2_image(raw, aes_key, xor_key)
+
+        self.assertEqual(source._decode_image_dat(encoded), (raw, "jpg"))
+
     def test_v2_image_alignment_keeps_full_padding_block(self):
         source = object.__new__(LocalWeChatSource)
         source.vault = MemoryVault()

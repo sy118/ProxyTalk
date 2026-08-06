@@ -7,6 +7,7 @@ import time
 import unittest
 
 from worker.proxytalk.models import SourceMessage
+from worker.proxytalk.errors import ProxyTalkError
 from worker.proxytalk.runtime import DraftRuntime
 from worker.proxytalk.store import RuntimeStore
 from worker.proxytalk.vault import MemoryVault
@@ -18,6 +19,8 @@ class FakeSource:
     def poll(self, projects, backlog): return [], []
     def enrich_for_model(self, project, messages, **_options): return messages
     def materialize_media(self, project, message, destination): return []
+    def image_preview(self, project, message):
+        return {"available": True, "mimeType": "image/png", "dataBase64": "aW1hZ2U=", "reason": ""}
 
 
 class FakeModel:
@@ -33,6 +36,26 @@ class FakeMcp:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_image_preview_uses_a_project_scoped_message_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RuntimeStore(root / "runtime.sqlite3")
+            runtime = DraftRuntime(root, root / "temp", store=store, vault=MemoryVault(), source=FakeSource(), model=FakeModel(), mcp=FakeMcp(), autostart=False)
+            try:
+                runtime.handle({"kind": "project.save", "project": {"id": "p1", "accountId": "me", "chatId": "friend", "name": "朋友", "kind": "direct"}})
+                runtime.handle({"kind": "project.save", "project": {"id": "p2", "accountId": "me", "chatId": "other", "name": "同事", "kind": "direct"}})
+                store.ingest([
+                    SourceMessage("p1", "image-1", "message/message_0.db", 8, 0, 8, 100, "friend", "朋友", "incoming", "image", "[图片]", media=[{"kind": "image"}]),
+                ], [])
+
+                preview = runtime.handle({"kind": "media.image", "projectId": "p1", "messageId": "image-1"})
+                self.assertTrue(preview["available"])
+                with self.assertRaises(ProxyTalkError) as raised:
+                    runtime.handle({"kind": "media.image", "projectId": "p2", "messageId": "image-1"})
+                self.assertEqual(raised.exception.code, "MESSAGE_NOT_FOUND")
+            finally:
+                runtime.close()
+
     def test_manual_generation_persists_one_editable_draft(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

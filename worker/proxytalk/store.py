@@ -580,6 +580,16 @@ class RuntimeStore:
             ).fetchall()
         return [self._message_public(row) for row in reversed(rows)]
 
+    def message(self, project_id: str, message_id: str) -> dict:
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT * FROM messages WHERE project_id=? AND source_key=? LIMIT 1",
+                (project_id, message_id),
+            ).fetchone()
+        if not row:
+            raise ProxyTalkError("MESSAGE_NOT_FOUND", "找不到这个聊天项目中的消息。")
+        return self._message_public(row)
+
     def export_messages(self, project_id: str, *, start_time: int = 0, end_time: int = 0) -> list[dict]:
         where = ["project_id=?"]
         params: list = [project_id]

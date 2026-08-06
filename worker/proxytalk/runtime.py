@@ -101,6 +101,9 @@ class DraftRuntime:
             return result
         if kind == "wechat.image_key.save":
             return {"wechat": self.source.save_image_key(str(body.get("imageKey") or ""))}
+        if kind == "wechat.image_key.scan":
+            with self._source_guard:
+                return {"wechat": self.source.scan_image_key()}
         if kind == "chat.list":
             with self._source_guard:
                 return {"chats": self.source.list_chats()}
@@ -155,6 +158,13 @@ class DraftRuntime:
                     before=int(body["before"]) if body.get("before") else None,
                 )
             }
+        if kind == "media.image":
+            project_id = str(body.get("projectId") or "")
+            message_id = str(body.get("messageId") or "")
+            project = self.store.project(project_id)
+            message = self.store.message(project_id, message_id)
+            with self._source_guard:
+                return self.source.image_preview(project, message)
         if kind == "runtime.start":
             with self._source_guard:
                 self._live = False

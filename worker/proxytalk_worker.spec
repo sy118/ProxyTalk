@@ -30,6 +30,7 @@ analysis = Analysis(
         "worker.proxytalk.vault",
         "worker.proxytalk.wechat_content",
         "worker.proxytalk.wechat_crypto",
+        "worker.proxytalk.wechat_image",
         "worker.proxytalk.wechat_source",
         "pysilk",
         *collect_submodules("mcp", filter=include_mcp),

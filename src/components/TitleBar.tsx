@@ -12,7 +12,7 @@ export function TitleBar({ version, onSettings }: { version: string; onSettings:
     <div className="brand" data-tauri-drag-region>
       <span className="brand-mark" aria-hidden="true"><i /><i /></span>
       <strong>ProxyTalk</strong>
-      <span className="version-chip">{version || "V0.0.2"}</span>
+      <span className="version-chip">{version || "V0.0.3"}</span>
     </div>
     <div className="window-actions">
       <IconButton label="全局设置" onClick={onSettings}><Settings size={16} /></IconButton>

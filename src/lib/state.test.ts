@@ -22,6 +22,6 @@ describe("durable UI state", () => {
 
   it("always presents release versions with uppercase V", () => {
     expect(displayVersion("0.0.1")).toBe("V0.0.1");
-    expect(displayVersion("v0.0.2")).toBe("V0.0.2");
+    expect(displayVersion("v0.0.3")).toBe("V0.0.3");
   });
 });

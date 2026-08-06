@@ -14,12 +14,12 @@ import { bootstrap, fillWechatInput, normalizeFailure, onRuntimeEvent, runtimeRe
 import { appendMessage, mergeMessages } from "./lib/state";
 import { checkForUpdate, installUpdate, type UpdateState } from "./lib/updater";
 import type { Update } from "@tauri-apps/plugin-updater";
-import type { AppSnapshot, Chat, ChatMessage, Draft, McpServer, Project, ProviderProfile, RuntimeEventEnvelope, RuntimeStatus, Settings, ToolTrace, WechatStatus } from "./types";
+import type { AppSnapshot, Chat, ChatMessage, Draft, ImagePreview, McpServer, Project, ProviderProfile, RuntimeEventEnvelope, RuntimeStatus, Settings, ToolTrace, WechatStatus } from "./types";
 
 const initialUpdate: UpdateState = { status: "idle", version: "", notes: "", progress: 0, error: "" };
 
 export default function App() {
-  const [version, setVersion] = useState("V0.0.2");
+  const [version, setVersion] = useState("V0.0.3");
   const [snapshot, setSnapshot] = useState<AppSnapshot>();
   const [selectedId, setSelectedId] = useState("");
   const [messageCache, setMessageCache] = useState<Record<string, ChatMessage[]>>({});
@@ -37,6 +37,7 @@ export default function App() {
   const selectedRef = useRef("");
   const runtimeMessageIds = useRef(new Set<string>());
   const loadedMessageProjects = useRef(new Set<string>());
+  const imagePreviewCache = useRef(new Map<string, Promise<ImagePreview>>());
 
   useEffect(() => { selectedRef.current = selectedId; }, [selectedId]);
 
@@ -238,9 +239,40 @@ export default function App() {
     try {
       const result = await runtimeRequest<{ wechat: WechatStatus }>({ kind: "wechat.image_key.save", imageKey });
       setSnapshot((current) => current ? { ...current, wechat: result.wechat } : current);
+      imagePreviewCache.current.clear();
       toast.success(imageKey ? "图片 AES Key 已安全保存" : "图片 AES Key 已清除");
     } catch (error) { reportError(error); throw error; }
   };
+
+  const scanImageKey = async () => {
+    setBusy("wechat-image-scan");
+    try {
+      const result = await runtimeRequest<{ wechat: WechatStatus }>({ kind: "wechat.image_key.scan" });
+      setSnapshot((current) => current ? { ...current, wechat: result.wechat } : current);
+      imagePreviewCache.current.clear();
+      toast.success("V2 图片 XOR + AES 密钥已通过本机图片验证");
+    } catch (error) { reportError(error); throw error; } finally { setBusy(""); }
+  };
+
+  const loadImage = useCallback((message: ChatMessage): Promise<ImagePreview> => {
+    const cacheKey = `${message.projectId}:${message.id}`;
+    const cached = imagePreviewCache.current.get(cacheKey);
+    if (cached) return cached;
+    const pending = runtimeRequest<ImagePreview>({
+      kind: "media.image",
+      projectId: message.projectId,
+      messageId: message.id,
+    }).catch((error) => {
+      imagePreviewCache.current.delete(cacheKey);
+      throw error;
+    });
+    if (imagePreviewCache.current.size >= 16) {
+      const oldest = imagePreviewCache.current.keys().next().value;
+      if (typeof oldest === "string") imagePreviewCache.current.delete(oldest);
+    }
+    imagePreviewCache.current.set(cacheKey, pending);
+    return pending;
+  }, []);
 
   const saveProvider = async (provider: ProviderProfile, apiKey: string) => {
     try {
@@ -304,11 +336,11 @@ export default function App() {
     <TitleBar version={version} onSettings={() => setSettingsOpen(true)} />
     <div className="workspace-grid">
       <ProjectRail projects={snapshot.projects} selectedId={selectedId} runtime={snapshot.runtime} unreadCounts={unreadCounts} onSelect={selectProject} onAdd={openNewProject} onToggleRuntime={() => void toggleRuntime()} onSettings={() => setSettingsOpen(true)} />
-      <ConversationPane project={selected} messages={selectedMessages} loading={loadingMessages} onEdit={() => setProjectDrawer("edit")} onExport={() => setExportOpen(true)} />
+      <ConversationPane project={selected} messages={selectedMessages} loading={loadingMessages} onEdit={() => setProjectDrawer("edit")} onExport={() => setExportOpen(true)} onLoadImage={loadImage} />
       <DraftPanel project={selected} draft={selectedDraft} busy={snapshot.runtime.activeGenerations > 0 && selectedDraft?.status === "generating"} onGenerate={() => void queueDraft("draft.generate")} onRewrite={(style) => void queueDraft("draft.rewrite", style)} onSave={(content) => void saveDraft(content)} onCopy={(content) => void copyDraft(content)} onFill={(content) => void fillDraft(content)} onApproveTool={(trace) => void approveTool(trace)} />
     </div>
     <ProjectDrawer open={projectDrawer !== null} project={projectDrawer === "edit" ? selected : undefined} chats={chats} loadingChats={loadingChats} providers={snapshot.providers} mcpServers={snapshot.mcpServers} onClose={() => setProjectDrawer(null)} onSave={saveProject} onDelete={deleteProject} />
-    <SettingsDrawer open={settingsOpen} snapshot={snapshot} updateState={updateState} busy={busy} onClose={() => setSettingsOpen(false)} onSelectWechat={selectWechat} onUnlockWechat={unlockWechat} onDetectWechat={detectWechat} onSaveImageKey={saveImageKey} onSaveProvider={saveProvider} onTestProvider={testProvider} onSaveMcp={saveMcp} onTestMcp={testMcp} onSaveSettings={saveSettings} onCheckUpdate={checkUpdate} onInstallUpdate={doInstallUpdate} />
+    <SettingsDrawer open={settingsOpen} snapshot={snapshot} updateState={updateState} busy={busy} onClose={() => setSettingsOpen(false)} onSelectWechat={selectWechat} onUnlockWechat={unlockWechat} onDetectWechat={detectWechat} onSaveImageKey={saveImageKey} onScanImageKey={scanImageKey} onSaveProvider={saveProvider} onTestProvider={testProvider} onSaveMcp={saveMcp} onTestMcp={testMcp} onSaveSettings={saveSettings} onCheckUpdate={checkUpdate} onInstallUpdate={doInstallUpdate} />
     <ExportDialog open={exportOpen} projects={snapshot.projects} initialProjectId={selectedId} busy={busy === "export"} onClose={() => setExportOpen(false)} onExport={exportChat} />
     {updateState.status === "available" && !settingsOpen && <div className="update-notice"><span className="update-notice-icon"><DownloadCloud size={20} /></span><div><strong>{updateState.version} 可以安装</strong><p>已通过签名清单发现新版本，由你确认后才会更新。</p></div><Button variant="quiet" onClick={() => setSettingsOpen(true)}>查看更新</Button><IconButton label="稍后提醒" onClick={() => setUpdateState((state) => ({ ...state, status: "idle" }))}><X size={15} /></IconButton></div>}
   </div>;

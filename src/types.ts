@@ -57,6 +57,13 @@ export interface ChatMessage {
   backlog: boolean;
 }
 
+export interface ImagePreview {
+  available: boolean;
+  mimeType: string;
+  dataBase64: string;
+  reason: string;
+}
+
 export interface ToolTrace {
   serverId: string;
   toolName: string;
@@ -123,6 +130,7 @@ export interface WechatStatus {
   coveredDatabaseCount: number;
   ready: boolean;
   imageKeyConfigured: boolean;
+  imageKeyVerified: boolean;
 }
 
 export interface RuntimeStatus {

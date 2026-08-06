@@ -1,6 +1,9 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Draft, Project } from "../types";
+import type { ChatMessage, Draft, Project } from "../types";
+import { ConversationPane } from "./ConversationPane";
 import { DraftPanel } from "./DraftPanel";
 import { ExportDialog } from "./ExportDialog";
 
@@ -37,7 +40,64 @@ const draft: Draft = {
   updatedAt: "",
 };
 
+const chatMessage = (id: string, kind: ChatMessage["kind"] = "text"): ChatMessage => ({
+  id,
+  projectId: "p1",
+  sourceDb: "message/message_0.db",
+  localId: Number(id.replace(/\D/g, "")) || 1,
+  serverId: 0,
+  sortSeq: Number(id.replace(/\D/g, "")) || 1,
+  createTime: 1_775_500_000 + (Number(id.replace(/\D/g, "")) || 1),
+  senderId: "friend",
+  senderName: "朋友",
+  direction: "incoming",
+  kind,
+  text: kind === "image" ? "[图片]" : `消息 ${id}`,
+  quote: null,
+  media: kind === "image" ? [{ kind: "image" }] : [],
+  mentionedMe: false,
+  backlog: false,
+});
+
 describe("reply workbench", () => {
+  it("height-constrains the middle pane so its message stream can scroll", () => {
+    const css = readFileSync(join(process.cwd(), "src", "index.css"), "utf8");
+    const rule = css.match(/\.conversation-pane\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(rule).toMatch(/min-height:\s*0/);
+    expect(rule).toMatch(/overflow:\s*hidden/);
+  });
+
+  it("opens at the newest message but preserves a manual upward scroll on append", async () => {
+    const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(1200);
+    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    const messages = Array.from({ length: 8 }, (_, index) => chatMessage(`m${index + 1}`));
+    const view = render(<ConversationPane project={project()} messages={messages} loading={false} onEdit={vi.fn()} onExport={vi.fn()} />);
+    const stream = view.container.querySelector(".message-stream") as HTMLDivElement;
+    await waitFor(() => expect(stream.scrollTop).toBe(1200));
+
+    stream.scrollTop = 120;
+    fireEvent.scroll(stream);
+    view.rerender(<ConversationPane project={project()} messages={[...messages, chatMessage("m9")]} loading={false} onEdit={vi.fn()} onExport={vi.fn()} />);
+    await waitFor(() => expect(stream.scrollTop).toBe(120));
+
+    scrollHeight.mockRestore();
+    clientHeight.mockRestore();
+  });
+
+  it("loads and renders a decoded local image inside the conversation", async () => {
+    const onLoadImage = vi.fn().mockResolvedValue({
+      available: true,
+      mimeType: "image/png",
+      dataBase64: "iVBORw0KGgo=",
+      reason: "",
+    });
+    const view = render(<ConversationPane project={project()} messages={[chatMessage("m1", "image")]} loading={false} onEdit={vi.fn()} onExport={vi.fn()} onLoadImage={onLoadImage} />);
+
+    const image = await view.findByRole("img", { name: "聊天图片" });
+    expect(image.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(onLoadImage).toHaveBeenCalledWith(expect.objectContaining({ id: "m1", kind: "image" }));
+  });
+
   it("keeps the main draft editable and exposes explicit rewrite/copy/fill actions", () => {
     const onRewrite = vi.fn();
     const onSave = vi.fn();

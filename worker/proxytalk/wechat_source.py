@@ -30,6 +30,13 @@ from .wechat_crypto import (
     decrypt_database,
     scan_wechat_process_keys,
 )
+from .wechat_image import (
+    ImageKeyPair,
+    resolve_aes_image_key,
+    scan_local_image_key,
+    scan_v2_image_templates,
+    wechat_process_ids,
+)
 
 
 KEY_VAULT_NAME = "wechat:sqlcipher-keys"
@@ -87,18 +94,7 @@ def discover_wechat_roots() -> list[Path]:
 
 
 def wechat_is_running() -> bool:
-    if not _is_windows():
-        return False
-    result = subprocess.run(
-        ["tasklist.exe", "/FI", "IMAGENAME eq Weixin.exe", "/NH"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=0x08000000,
-        check=False,
-    )
-    return "Weixin.exe" in result.stdout
+    return bool(wechat_process_ids())
 
 
 class LocalWeChatSource:
@@ -131,6 +127,7 @@ class LocalWeChatSource:
         selected = Path(configured) if configured else (roots[0] if roots else None)
         databases = collect_encrypted_databases(selected) if selected and selected.is_dir() else []
         covered = sum(1 for _, salt, _ in databases if salt in keys)
+        image_pair = self._image_key_pair()
         return {
             "platformSupported": _is_windows(),
             "running": wechat_is_running(),
@@ -143,7 +140,8 @@ class LocalWeChatSource:
             "databaseCount": len(databases),
             "coveredDatabaseCount": covered,
             "ready": bool(selected and databases and covered == len(databases)),
-            "imageKeyConfigured": self.vault.has(IMAGE_KEY_VAULT_NAME),
+            "imageKeyConfigured": image_pair is not None,
+            "imageKeyVerified": bool(image_pair and image_pair.verified),
         }
 
     def save_image_key(self, value: str) -> dict:
@@ -157,8 +155,64 @@ class LocalWeChatSource:
             raise ProxyTalkError("WECHAT_IMAGE_KEY_INVALID", "图片 AES Key 必须是 16 个 ASCII 字符。") from exc
         if len(encoded) != 16:
             raise ProxyTalkError("WECHAT_IMAGE_KEY_INVALID", "图片 AES Key 必须是 16 个 ASCII 字符。")
-        self.vault.put_text(IMAGE_KEY_VAULT_NAME, key)
+        root = self._configured_root()
+        templates = scan_v2_image_templates(root.parent)
+        if not templates:
+            raise ProxyTalkError(
+                "WECHAT_IMAGE_TEMPLATE_MISSING",
+                "没有找到可用于验证的 V2 图片。请先在微信中打开几张普通图片，再重试。",
+                retryable=True,
+            )
+        pair = resolve_aes_image_key(key, templates)
+        if pair is None:
+            raise ProxyTalkError(
+                "WECHAT_IMAGE_KEY_INVALID",
+                "这个 AES Key 无法通过本机 V2 图片验证，未保存。",
+                retryable=True,
+            )
+        self._save_image_key_pair(pair)
         return self.inspect()
+
+    def scan_image_key(self) -> dict:
+        root = self._configured_root()
+        self.event_sink({"kind": "runtime.status", "scope": "wechat_image", "status": "scanning"})
+        result = scan_local_image_key(
+            root.parent,
+            wxids=(root.parent.name,),
+            progress=lambda message: self.event_sink(
+                {
+                    "kind": "runtime.status",
+                    "scope": "wechat_image",
+                    "status": "scanning",
+                    "message": message,
+                }
+            ),
+        )
+        if result.pair is None:
+            messages = {
+                "no_templates": "没有找到 V2 图片。请保持微信运行，先打开几张普通图片，再重新扫描。",
+                "wechat_not_running": "未检测到正在运行的微信，无法扫描图片密钥。",
+                "platform_unsupported": "图片密钥自动扫描目前只支持 Windows。",
+                "not_found": "找到 V2 图片，但没有发现能通过真实图片验证的密钥。请在微信中打开图片后重试；必要时以管理员身份运行。",
+            }
+            raise ProxyTalkError(
+                "WECHAT_IMAGE_KEY_NOT_FOUND",
+                messages.get(result.reason, "没有找到可验证的 V2 图片密钥。"),
+                retryable=True,
+                details={"reason": result.reason, "templateCount": result.template_count},
+            )
+        self._save_image_key_pair(result.pair)
+        status = self.inspect()
+        self.event_sink(
+            {
+                "kind": "runtime.status",
+                "scope": "wechat_image",
+                "status": "ready",
+                "method": result.method,
+                "templateCount": result.template_count,
+            }
+        )
+        return status
 
     def unlock(self, db_dir: str) -> dict:
         root = self._validate_root(Path(db_dir))
@@ -343,6 +397,54 @@ class LocalWeChatSource:
                 entry.setdefault("reason", "当前微信媒体索引未提供可验证的本地文件")
             output.append(entry)
         return output
+
+    def image_preview(
+        self,
+        project: dict,
+        message: dict,
+        *,
+        max_bytes: int = 12 * 1024 * 1024,
+    ) -> dict:
+        """Return one bounded image payload without exposing a local filesystem path."""
+        if message.get("projectId") != project.get("id"):
+            raise ProxyTalkError("MEDIA_MESSAGE_MISMATCH", "图片消息不属于这个聊天项目。")
+        if message.get("kind") != "image":
+            raise ProxyTalkError("MEDIA_KIND_UNSUPPORTED", "这条消息不是可预览的图片消息。")
+        resolved = self._resolve_image(project, int(message.get("localId") or 0))
+        if not resolved:
+            return {
+                "available": False,
+                "mimeType": "",
+                "dataBase64": "",
+                "reason": "未找到可验证或可解密的本地微信图片",
+            }
+        raw, extension, _ = resolved
+        if len(raw) > max_bytes:
+            return {
+                "available": False,
+                "mimeType": "",
+                "dataBase64": "",
+                "reason": "图片超过 12 MiB 的内联预览上限，可通过导出查看",
+            }
+        mime_type = {
+            "jpg": "image/jpeg",
+            "png": "image/png",
+            "gif": "image/gif",
+            "webp": "image/webp",
+        }.get(extension, "")
+        if not mime_type:
+            return {
+                "available": False,
+                "mimeType": "",
+                "dataBase64": "",
+                "reason": "图片格式不支持内联预览",
+            }
+        return {
+            "available": True,
+            "mimeType": mime_type,
+            "dataBase64": base64.b64encode(raw).decode("ascii"),
+            "reason": "",
+        }
 
     def enrich_for_model(
         self,
@@ -579,9 +681,7 @@ class LocalWeChatSource:
                 continue
             for path in search_root.rglob(f"{file_md5}*.dat"):
                 name = path.stem.lower()
-                if "_t" in name:
-                    continue
-                priority = 0 if name.endswith("_h") else 1 if name == file_md5 else 2
+                priority = 0 if name.endswith("_h") else 1 if name == file_md5 else 3 if name.endswith("_t") else 2
                 candidates.append((priority, path))
         for _, path in sorted(candidates, key=lambda item: item[0]):
             try:
@@ -618,10 +718,12 @@ class LocalWeChatSource:
             return None
         if data[:6] in {b"\x07\x08V1\x08\x07", b"\x07\x08V2\x08\x07"}:
             if data[:6].startswith(b"\x07\x08V2"):
-                image_key = self.vault.get_text(IMAGE_KEY_VAULT_NAME)
-                key = image_key.encode("ascii", errors="ignore")[:16]
+                pair = self._image_key_pair()
+                key = pair.aes_key.encode("ascii", errors="ignore") if pair else b""
+                xor_key = pair.xor_key if pair else 0
             else:
                 key = b"cfcd208495d565ef"
+                xor_key = 0x88
             if len(key) != 16:
                 return None
             try:
@@ -636,7 +738,7 @@ class LocalWeChatSource:
                 decrypted_head = unpad(AES.new(key, AES.MODE_ECB).decrypt(data[offset : offset + aligned]), 16)
                 offset += aligned
                 middle = data[offset:tail_start]
-                tail = bytes(value ^ 0x88 for value in data[tail_start:])
+                tail = bytes(value ^ xor_key for value in data[tail_start:])
                 raw = decrypted_head + middle + tail
             except (ValueError, struct.error):
                 return None
@@ -652,6 +754,52 @@ class LocalWeChatSource:
                 return None
         extension = self._image_extension(raw)
         return (raw, extension) if extension else None
+
+    def _save_image_key_pair(self, pair: ImageKeyPair) -> None:
+        self.vault.put_text(
+            IMAGE_KEY_VAULT_NAME,
+            json.dumps(
+                {
+                    "aesKey": pair.aes_key,
+                    "xorKey": pair.xor_key,
+                    "verified": bool(pair.verified),
+                },
+                separators=(",", ":"),
+            ),
+        )
+
+    def _image_key_pair(self) -> ImageKeyPair | None:
+        raw = self.vault.get_text(IMAGE_KEY_VAULT_NAME)
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            value = None
+        if isinstance(value, dict):
+            aes_key = str(value.get("aesKey") or "")
+            xor_key = value.get("xorKey")
+            try:
+                encoded = aes_key.encode("ascii")
+                numeric_xor = int(xor_key)
+            except (UnicodeEncodeError, TypeError, ValueError):
+                return None
+            if len(encoded) == 16 and not isinstance(xor_key, bool) and 0 <= numeric_xor <= 0xFF:
+                return ImageKeyPair(
+                    aes_key=aes_key,
+                    xor_key=numeric_xor,
+                    verified=bool(value.get("verified")),
+                )
+            return None
+        try:
+            encoded = raw.encode("ascii")
+        except UnicodeEncodeError:
+            return None
+        if len(encoded) == 16:
+            # V0.0.2 stored only the AES value and always used WeChat's legacy
+            # 0x88 XOR byte. Keep it readable until the automatic scan upgrades it.
+            return ImageKeyPair(aes_key=raw, xor_key=0x88, verified=False)
+        return None
 
     @staticmethod
     def _image_extension(raw: bytes) -> str:

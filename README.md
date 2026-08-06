@@ -4,7 +4,7 @@ ProxyTalk 是一个面向 Windows x64 的本地微信回复助手。它把一个
 
 草稿只能复制，或在严格校验当前微信聊天后填入空白输入框。ProxyTalk 不会点击发送按钮、不会模拟 Enter，也不提供自动发送。
 
-> 当前版本：`V0.0.2`（应用内部 SemVer 为 `0.0.2`）。当前只支持一个已经登录的个人微信账号和 WeChat 4.x。微信升级可能改变数据库或 UI Automation 结构；遇到不兼容时应用会明确报错，不会修改微信原始数据库。
+> 当前版本：`V0.0.3`（应用内部 SemVer 为 `0.0.3`）。当前只支持一个已经登录的个人微信账号和 WeChat 4.x。微信升级可能改变数据库或 UI Automation 结构；遇到不兼容时应用会明确报错，不会修改微信原始数据库。
 
 ## 主要能力
 
@@ -36,7 +36,7 @@ ProxyTalk 是一个面向 Windows x64 的本地微信回复助手。它把一个
 
 ## 图片与语音
 
-较新的 V2 微信图片可能需要额外的 16 字符 ASCII AES Key。可在“微信数据”中配置；该 Key 与数据库密钥一样只以 DPAPI 密文保存。通常图片目录会自动定位，也可在“运行偏好”中逐行添加额外图片搜索目录。
+较新的 V2 微信图片需要一对 XOR + AES 密钥。在“微信数据”中保持微信运行、先打开几张普通图片，再点击“自动扫描图片密钥”；ProxyTalk 会优先尝试本地 `kvcomm` 派生，必要时扫描微信可写内存，并且只保存通过真实 V2 图片头和 JPEG 尾部验证的密钥对。密钥只以 DPAPI 密文保存，不会显示在界面或日志中。聊天区会直接显示可解密图片；图片缺失、过大或验证失败时会给出明确占位提示。通常图片目录会自动定位，也可在“运行偏好”中逐行添加额外图片搜索目录。
 
 本地语音转录默认关闭。启用后需要配置一个本地命令，参数模板每行代表一个独立参数：
 
@@ -87,15 +87,12 @@ Python DraftRuntime
 
 ## GitHub Actions：唯一构建入口
 
-本仓库明确禁止在开发机执行本地构建、测试或打包。不要在本地运行：
+本仓库明确禁止在开发机执行本地构建或打包。定向回归测试和类型检查可以本地运行，但安装包与正式构建结果只认 GitHub Actions。不要在本地运行：
 
 ```text
 pnpm build
-pnpm test
+pnpm build:renderer
 cargo build
-cargo check
-cargo test
-cargo clippy
 tauri build
 PyInstaller
 ```
@@ -113,7 +110,7 @@ PyInstaller
 
 私钥和密码不得提交到仓库。Tauri updater 公钥已经写入 `src-tauri/tauri.conf.json`。首版没有默认配置付费 Authenticode 证书，因此 Windows 仍可能显示 SmartScreen 提示；这与 Tauri updater 自身的更新签名校验是两套机制。
 
-`V0.0.2` 的发布顺序是：先让 `main` 的 CI 与快照工作流通过，再推送 `V0.0.2` 标签。Release 工作流会生成 `latest.json`，其中版本为 `0.0.2`，资产 URL 保留大写标签路径 `V0.0.2`。应用固定从下面的公开地址检查更新：
+`V0.0.3` 的发布顺序是：先让 `main` 的 CI 与快照工作流通过，再推送 `V0.0.3` 标签。Release 工作流会生成 `latest.json`，其中版本为 `0.0.3`，资产 URL 保留大写标签路径 `V0.0.3`。应用固定从下面的公开地址检查更新：
 
 <https://github.com/sy118/ProxyTalk/releases/latest/download/latest.json>
 
